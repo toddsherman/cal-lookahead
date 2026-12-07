@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hostingView: NSHostingView<CalendarPopoverShell>!
     private var cachedPanelSize: NSSize = .zero
     private var isMenuOpen = false
+    private var lastAutoCloseTime: CFAbsoluteTime = 0
 
     private var cancellables: Set<AnyCancellable> = []
     private var midnightTimer: Timer?
@@ -161,13 +162,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func togglePanel() {
         if panel.isVisible {
-            closePanel()
-        } else {
-            openPanel()
+            closePanel(fromAutoDismiss: false)
+            return
         }
+
+        // Belt-and-suspenders guard: if an outside-click or resign-active observer already closed
+        // the panel moments ago on this exact same click, don't immediately reopen it.
+        if CFAbsoluteTimeGetCurrent() - lastAutoCloseTime < 0.20 {
+            lastAutoCloseTime = 0
+            return
+        }
+
+        openPanel()
     }
 
     private func openPanel() {
+        lastAutoCloseTime = 0
         let monthBefore = viewModel.labeledMonth
         if !viewModel.settings.isPinned {
             viewModel.jumpToToday()
@@ -182,21 +192,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // reliably to our panel without changing the foreground app's menu bar or showing a Dock icon.
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-        statusItem.button?.highlight(true)
+        syncStatusButtonHighlight(true)
         installEventMonitors()
     }
 
-    private func closePanel() {
+    private func closePanel(fromAutoDismiss: Bool = false) {
+        if fromAutoDismiss {
+            lastAutoCloseTime = CFAbsoluteTimeGetCurrent()
+        } else {
+            lastAutoCloseTime = 0
+        }
+
         if panel.isVisible {
             panel.orderOut(nil)
         }
-        statusItem.button?.highlight(false)
+        syncStatusButtonHighlight(false)
         removeEventMonitors()
 
         // When unpinned, pre-reset back to Today while hidden so the next open is already
         // laid out at the exact row height with zero 1-frame jump.
         if !viewModel.settings.isPinned {
             viewModel.jumpToToday()
+        }
+    }
+
+    private func syncStatusButtonHighlight(_ highlighted: Bool) {
+        // Defer highlight change out of NSStatusBarButton's mouseDown tracking cycle so it never fights clicks.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statusItem.button?.highlight(highlighted && self.panel.isVisible)
         }
     }
 
@@ -216,28 +240,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.panel.isVisible, !self.viewModel.settings.isPinned, !self.isMenuOpen else { return }
             let mouseLoc = NSEvent.mouseLocation
-            // Ignore clicks on the status bar icon or inside our own panel; statusItemClicked handles toggling.
-            if self.panel.frame.contains(mouseLoc) || self.isPointInStatusButton(mouseLoc) {
+            // Ignore clicks on our status bar item or inside our panel; statusItemClicked handles toggling.
+            if self.panel.frame.contains(mouseLoc) || self.isPointInStatusItem(mouseLoc) {
                 return
             }
-            self.closePanel()
+            self.closePanel(fromAutoDismiss: true)
         }
 
         localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self, self.panel.isVisible, !self.viewModel.settings.isPinned, !self.isMenuOpen else { return event }
             let eventWindow = event.window
             let statusWindow = self.statusItem.button?.window
-            if eventWindow != self.panel && eventWindow != statusWindow && !self.isPointInStatusButton(NSEvent.mouseLocation) {
-                self.closePanel()
+            let isOwnStatusBarWindow = eventWindow != nil && (
+                eventWindow == statusWindow || NSStringFromClass(type(of: eventWindow!)).contains("StatusBar")
+            )
+            if eventWindow != self.panel && !isOwnStatusBarWindow && !self.isPointInStatusItem(NSEvent.mouseLocation) {
+                self.closePanel(fromAutoDismiss: true)
             }
             return event
         }
     }
 
-    private func isPointInStatusButton(_ screenPoint: NSPoint) -> Bool {
+    private func isPointInStatusItem(_ screenPoint: NSPoint) -> Bool {
         guard let button = statusItem.button, let buttonWindow = button.window else { return false }
+        // Check the full NSStatusBarWindow frame (not just inner button.bounds) so clicks near the
+        // top/bottom/edges of a tall/notched menu bar are always recognized as status-item clicks.
+        let windowRect = buttonWindow.frame.insetBy(dx: -4, dy: -8)
+        if windowRect.contains(screenPoint) {
+            return true
+        }
         let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
-        return buttonRect.insetBy(dx: -2, dy: -4).contains(screenPoint)
+        return buttonRect.insetBy(dx: -4, dy: -8).contains(screenPoint)
     }
 
     private func removeEventMonitors() {
@@ -405,8 +438,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.panel.isVisible, !self.viewModel.settings.isPinned, !self.isMenuOpen else { return }
-                self.closePanel()
+                guard let self,
+                      self.panel.isVisible,
+                      !self.viewModel.settings.isPinned,
+                      !self.isMenuOpen,
+                      !self.isPointInStatusItem(NSEvent.mouseLocation) else { return }
+                self.closePanel(fromAutoDismiss: true)
             }
         })
 
